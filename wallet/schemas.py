@@ -175,6 +175,96 @@ class ConfirmRequest(BaseModel):
         return _clean(value)
 
 
+class ArrivalOutput(BaseModel):
+    """One synthesized output of the confirmed consolidation transaction.
+
+    ``address`` / ``amount_sats`` must match the confirmed withdrawal version
+    exactly; ``vout`` is the output's real index inside the confirmation tx.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    vout: NonNegativeIndex
+    address: str = Field(min_length=1, max_length=256)
+    amount_sats: Sats
+
+    @field_validator("address")
+    @classmethod
+    def _not_blank_address(cls, value: str) -> str:
+        return _clean(value)
+
+
+class ConsolidationArrivalCreate(BaseModel):
+    """Book the arrival of a confirmed withdrawal to the consolidation address.
+
+    ``txid`` must be the confirmation txid of a withdrawal whose recipient is
+    the consolidation address configured at startup.  ``recipient`` describes
+    the synthesized output paying the wallet back; ``change`` is required iff
+    the confirmed version recorded change.  Re-reporting identical details
+    returns the original recipient coin id; a modified report is rejected.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "summary": "收款用编号 0、找零实际在编号 1",
+                    "value": {
+                        "txid": "cc" * 32,
+                        "recipient": {
+                            "vout": 0,
+                            "address": "bcrt1qconsolidation",
+                            "amount_sats": 7_000,
+                        },
+                        "change": {
+                            "vout": 1,
+                            "address": "bcrt1qchange",
+                            "amount_sats": 2_000,
+                        },
+                    },
+                },
+                {
+                    "summary": "收款复用找零的暂记编号（找零实际在编号 0，收款在编号 1）",
+                    "value": {
+                        "txid": "cc" * 32,
+                        "recipient": {
+                            "vout": 1,
+                            "address": "bcrt1qconsolidation",
+                            "amount_sats": 7_000,
+                        },
+                        "change": {
+                            "vout": 0,
+                            "address": "bcrt1qchange",
+                            "amount_sats": 2_000,
+                        },
+                    },
+                },
+                {
+                    "summary": "无找零的归集到账",
+                    "value": {
+                        "txid": "dd" * 32,
+                        "recipient": {
+                            "vout": 0,
+                            "address": "bcrt1qconsolidation",
+                            "amount_sats": 9_000,
+                        },
+                    },
+                },
+            ]
+        },
+    )
+
+    txid: str = Field(min_length=1, max_length=128)
+    recipient: ArrivalOutput
+    change: ArrivalOutput | None = None
+
+    @field_validator("txid")
+    @classmethod
+    def _not_blank_txid(cls, value: str) -> str:
+        return _clean(value)
+
+
 # ---------------------------------------------------------------------------
 # Responses
 # ---------------------------------------------------------------------------
@@ -187,8 +277,9 @@ class UtxoOut(BaseModel):
     status: str  # available | reserved | spent
     reserved_by_root_id: str | None = None
     spent_by_withdrawal_id: str | None = None
-    origin: str  # synthetic | change
+    origin: str  # synthetic | change | consolidation
     change_from_withdrawal_id: str | None = None
+    consolidation_from_withdrawal_id: str | None = None
     created_at: str
 
 
@@ -243,6 +334,18 @@ class ConfirmationOut(BaseModel):
 class ConfirmResult(BaseModel):
     withdrawal: WithdrawalOut
     confirmation: ConfirmationOut
+
+
+class ConsolidationArrivalOut(BaseModel):
+    arrival_id: int
+    withdrawal_id: str
+    root_id: str
+    txid: str
+    #: The recipient output, freshly booked as an available UTXO.
+    recipient: ChangeUtxoOut
+    #: The change output, re-booked to its real vout under its original coin id.
+    change: ChangeUtxoOut | None
+    created_at: str
 
 
 class RootOut(BaseModel):

@@ -11,6 +11,10 @@ Checks:
      the top-up is released, and v2 becomes un-settleable
   4. reuse the released coin in a new withdrawal and spend it
   5. ledger order
+  6. consolidation arrival: recipient reuses the change coin's tentative vout,
+     the change keeps its coin id at the real vout; conflicts are rejected
+     atomically; identical re-reports replay, modified ones are refused
+  7. restart again: arrival and confirmation replays still return the originals
 """
 
 from __future__ import annotations
@@ -31,6 +35,8 @@ import uvicorn
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+CONSOL_ADDR = "bcrt1qconsolidation"
+
 
 def free_port() -> int:
     with socket.socket() as s:
@@ -45,7 +51,8 @@ class Server:
         self.port = port
         self.base = f"http://127.0.0.1:{port}"
         config = uvicorn.Config(
-            create_app(db), host="127.0.0.1", port=port, log_level="warning",
+            create_app(db, consolidation_address=CONSOL_ADDR),
+            host="127.0.0.1", port=port, log_level="warning",
             lifespan="on",
         )
         self._server = uvicorn.Server(config)
@@ -151,12 +158,102 @@ def main() -> None:
                        "withdrawal_created", "withdrawal_confirmed"], ops
         print("live: ledger order is", ops)
 
+        # ---- consolidation arrivals ---------------------------------------
+        # Coin 3 is the change coin of v1's confirmation (2 000 sats).
+        cw = call(base, "POST", "/api/withdrawals", {
+            "to_address": CONSOL_ADDR, "to_amount_sats": 1_500,
+            "fee_sats": 400, "input_utxo_ids": [3],
+            "change_address": "bcrt1qchange"}, expect=201)
+        assert cw["change_sats"] == 100
+        cconf = call(base, "POST", f"/api/withdrawals/{cw['id']}/confirm",
+                     {"txid": "ff" * 32})
+        change_coin = cconf["confirmation"]["change_utxo"]
+        assert change_coin["vout"] == 1  # tentative index
+        # The real layout: change at vout 0, recipient reuses tentative vout 1.
+        arr_body = {
+            "txid": "ff" * 32,
+            "recipient": {"vout": 1, "address": CONSOL_ADDR,
+                          "amount_sats": 1_500},
+            "change": {"vout": 0, "address": "bcrt1qchange",
+                       "amount_sats": 100},
+        }
+        arr = call(base, "POST", "/api/consolidation-arrivals", arr_body,
+                   expect=201)
+        assert arr["change"]["utxo_id"] == change_coin["utxo_id"]
+        assert arr["change"]["vout"] == 0
+        recipient_id = arr["recipient"]["utxo_id"]
+        coin = call(base, "GET", f"/api/utxos/{recipient_id}")
+        assert coin["status"] == "available" and coin["vout"] == 1
+        assert coin["origin"] == "consolidation"
+        print("live: arrival booked; recipient reuses the tentative vout, "
+              "change keeps its coin id at the real vout")
+
+        # A second consolidation withdrawal (coin 4, no change) for the
+        # conflict checks.
+        cw2 = call(base, "POST", "/api/withdrawals", {
+            "to_address": CONSOL_ADDR, "to_amount_sats": 90,
+            "fee_sats": 10, "input_utxo_ids": [4]}, expect=201)
+        call(base, "POST", f"/api/withdrawals/{cw2['id']}/confirm",
+             {"txid": "ab" * 32})
+        squat = call(base, "POST", "/api/utxos", {
+            "txid": "ab" * 32, "vout": 3, "amount_sats": 50,
+            "address": "bcrt1qsquat"}, expect=201)
+        clash = call(base, "POST", "/api/consolidation-arrivals", {
+            "txid": "ab" * 32,
+            "recipient": {"vout": 3, "address": CONSOL_ADDR,
+                          "amount_sats": 90}}, expect=409)
+        assert clash["error"]["code"] == "vout_conflict"
+        assert call(base, "GET", f"/api/utxos/{squat['id']}")["vout"] == 3
+        ok2 = call(base, "POST", "/api/consolidation-arrivals", {
+            "txid": "ab" * 32,
+            "recipient": {"vout": 0, "address": CONSOL_ADDR,
+                          "amount_sats": 90}}, expect=201)
+        assert ok2["change"] is None
+        print("live: conflicting output index rejected atomically, "
+              "correct report then booked")
+
+        # Non-consolidation withdrawals are refused, as are modified re-reports.
+        not_consol = call(base, "POST", "/api/consolidation-arrivals", {
+            "txid": "ee" * 32,
+            "recipient": {"vout": 0, "address": "bcrt1qrecipient2",
+                          "amount_sats": 4_000},
+            "change": {"vout": 1, "address": "bcrt1qchange",
+                       "amount_sats": 100}}, expect=409)
+        assert not_consol["error"]["code"] == "not_consolidation_withdrawal"
+        replay = call(base, "POST", "/api/consolidation-arrivals", arr_body,
+                      expect=201)
+        assert replay == arr
+        changed = dict(arr_body, recipient=dict(arr_body["recipient"],
+                                                amount_sats=1_501))
+        mismatch = call(base, "POST", "/api/consolidation-arrivals", changed,
+                        expect=409)
+        assert mismatch["error"]["code"] == "arrival_mismatch"
+        print("live: identical re-report replays, modified re-report refused")
+
         docs = urllib.request.urlopen(base + "/docs", timeout=5)
         assert docs.status == 200
         spec = json.loads(urllib.request.urlopen(base + "/openapi.json",
                                                  timeout=5).read())
         assert "examples" in spec["components"]["schemas"]["WithdrawalCreate"]
+        assert "examples" in spec["components"]["schemas"][
+            "ConsolidationArrivalCreate"]
         print("live: /docs and embedded examples served")
+
+    # ---- second restart: replays still return the originals ----------------
+    with Server(db, free_port()) as srv:
+        base = srv.base
+        replay = call(base, "POST", "/api/consolidation-arrivals", arr_body,
+                      expect=201)
+        assert replay["recipient"]["utxo_id"] == recipient_id
+        confirm_replay = call(
+            base, "POST", f"/api/withdrawals/{cw['id']}/confirm",
+            {"txid": "ff" * 32})
+        assert confirm_replay == cconf
+        assert (confirm_replay["confirmation"]["change_utxo"]["vout"] == 1)
+        ops = [e["op"] for e in call(base, "GET", "/api/ledger")]
+        assert ops.count("consolidation_arrived") == 2
+        print("live: after restart, arrival replay returns the original "
+              "coin id and confirm replay returns the first receipt")
 
     print("SMOKE OK")
 

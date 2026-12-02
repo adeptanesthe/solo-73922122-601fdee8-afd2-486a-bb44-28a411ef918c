@@ -6,6 +6,9 @@ services:
       - "8000:8000"
     environment:
       WALLET_DB_PATH: /data/wallet.db
+      # 归集地址：只有发往该地址的已确认提币才受理归集到账。
+      # 合成示例地址，生产环境替换为钱包自己的归集地址。
+      WALLET_CONSOLIDATION_ADDRESS: bcrt1qconsolidation
     volumes:
       - wallet-data:/data
     restart: unless-stopped

@@ -15,6 +15,8 @@ from .db import DEFAULT_DB_PATH, Store
 from .schemas import (
     ConfirmRequest,
     ConfirmResult,
+    ConsolidationArrivalCreate,
+    ConsolidationArrivalOut,
     ErrorResponse,
     RootOut,
     UtxoCreate,
@@ -26,7 +28,7 @@ from .schemas import (
 from .service import ApiError, WalletService
 
 DESCRIPTION = """
-离线（合成）UTXO 钱包 API：整数聪记账、提币、加费替换、确认结算。
+离线（合成）UTXO 钱包 API：整数聪记账、提币、加费替换、确认结算、归集到账。
 
 ## 核心规则
 
@@ -40,9 +42,15 @@ DESCRIPTION = """
 * **占款**：确认前，所有版本用过的输入都由该提币单（root）占用，其他提币不能使用。
 * **确认**：登记任一版本的确认时，只花掉该版本的输入、按该版本记录找零，
   并释放该单其他版本占用的输入；root 内其余待定版本随之作废，不能再结算。
-  同一版本重复上报返回原结果（幂等）；root 已完成结算后，其他版本上报返回 409。
-* **顺序与持久化**：加费、确认、录入/发起按入账顺序串行生效；任何失败整体回滚，
-  不会留下半截账。SQLite 落盘（WAL + FULL），进程重启后可继续操作。
+  同一版本重复上报返回**首次回执原文**（幂等）；root 已完成结算后，其他版本上报返回 409。
+* **归集到账**：`POST /api/consolidation-arrivals` 把已确认提币的链上输出归账——
+  只受理发往启动配置归集地址（`WALLET_CONSOLIDATION_ADDRESS`）的提币；
+  按实际确认的版本核对收款/找零的地址与整数聪金额，输出编号不得重复、不得与其他币冲突，
+  不符则整笔退回。收款记为新的可用 UTXO（返回币号）；找零按实际输出编号归账，
+  **保留原币号**及其占用/花费记录，收款可复用找零腾出的暂记编号。
+  相同明细重报返回原收款币号；改报拒绝。
+* **顺序与持久化**：加费、确认、归集、录入/发起按入账顺序串行生效；任何失败整体回滚，
+  不会留下半截账。SQLite 落盘（WAL + FULL），进程重启后可继续操作、可重报。
 
 ## 合成示例（可直接复制到 Swagger UI 的 “Try it out”）
 
@@ -97,14 +105,57 @@ v2 状态变为 superseded，且之后无法再结算。随后即可用输入 2 
 
 ### 5. 再次上报同一版本
 
-同一 `POST /api/withdrawals/{v1_id}/confirm` 重放会返回完全相同的原始结果。
+同一 `POST /api/withdrawals/{v1_id}/confirm` 重放会返回完全相同的首次回执。
+
+### 6. 归集：向归集地址提币并确认
+
+归集地址由启动配置给出（compose 中为 `WALLET_CONSOLIDATION_ADDRESS`，
+示例值 `bcrt1qconsolidation`）。用释放出来的输入 2 向归集地址提币：
+
+```http
+POST /api/withdrawals
+{
+  "to_address": "bcrt1qconsolidation",
+  "to_amount_sats": 4000,
+  "fee_sats": 900,
+  "input_utxo_ids": [2],
+  "change_address": "bcrt1qchange"
+}
+```
+
+```http
+POST /api/withdrawals/{w_id}/confirm
+{"txid": "dddd...dd"}
+```
+
+确认时找零 100 聪先按暂记编号（vout 1）入账。
+
+### 7. 登记归集到账（按链上实际输出编号归账）
+
+假设链上实际布局是：找零在 vout 0，收款在 vout 1（即收款复用了找零的暂记编号）：
+
+```http
+POST /api/consolidation-arrivals
+{
+  "txid": "dddd...dd",
+  "recipient": {"vout": 1, "address": "bcrt1qconsolidation", "amount_sats": 4000},
+  "change":    {"vout": 0, "address": "bcrt1qchange",       "amount_sats": 100}
+}
+```
+
+结果：找零币**保留原币号**改记到 vout 0；收款 4000 聪记为新的可用 UTXO（vout 1）
+并返回新币号。相同明细重报返回同一收款币号；明细不符或编号冲突则整笔退回，
+不产生任何账务变化。
 """
 
 
-def create_app(db_path: str | os.PathLike[str] | None = None) -> FastAPI:
+def create_app(db_path: str | os.PathLike[str] | None = None,
+               consolidation_address: str | None = None) -> FastAPI:
     path = str(db_path) if db_path is not None else DEFAULT_DB_PATH
+    if consolidation_address is None:
+        consolidation_address = os.environ.get("WALLET_CONSOLIDATION_ADDRESS")
     store = Store(path)
-    service = WalletService(store)
+    service = WalletService(store, consolidation_address=consolidation_address)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -259,6 +310,23 @@ def create_app(db_path: str | os.PathLike[str] | None = None) -> FastAPI:
     )
     def confirm_withdrawal(withdrawal_id: str, body: ConfirmRequest) -> ConfirmResult:
         return service.confirm_withdrawal(withdrawal_id, body)
+
+    # ------------------------------------------------------------------
+    # consolidation arrivals
+    # ------------------------------------------------------------------
+    @app.post(
+        "/api/consolidation-arrivals",
+        response_model=ConsolidationArrivalOut,
+        status_code=201,
+        tags=["consolidation"],
+        summary="登记归集到账：核对已确认提币的收款/找零输出并归账（幂等）",
+        responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse},
+                   409: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+    )
+    def register_consolidation_arrival(
+        body: ConsolidationArrivalCreate,
+    ) -> ConsolidationArrivalOut:
+        return service.register_consolidation_arrival(body)
 
     # ------------------------------------------------------------------
     # roots / ledger

@@ -13,6 +13,8 @@ from .schemas import (
     ConfirmationOut,
     ConfirmRequest,
     ConfirmResult,
+    ConsolidationArrivalCreate,
+    ConsolidationArrivalOut,
     RootOut,
     UtxoCreate,
     UtxoOut,
@@ -42,8 +44,32 @@ def _json(value: Any) -> str:
 
 
 class WalletService:
-    def __init__(self, store: Store) -> None:
+    def __init__(self, store: Store, consolidation_address: str | None = None) -> None:
         self.store = store
+        address = (consolidation_address or "").strip()
+        #: Only confirmed withdrawals paying this address may be booked as
+        #: consolidation arrivals.  ``None`` disables the arrival endpoint.
+        self.consolidation_address = address or None
+        self._backfill_receipts()
+
+    def _backfill_receipts(self) -> None:
+        """Snapshot first confirmation receipts for pre-migration rows.
+
+        Volumes created before receipts were stored have ``receipt_json``
+        NULL.  No arrival can have been booked yet on such a volume, so the
+        re-derived receipt equals the one first returned.
+        """
+        with self.store.tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM withdrawals WHERE status = 'confirmed' "
+                "AND receipt_json IS NULL"
+            ).fetchall()
+            for w in rows:
+                result = self._replay_confirmation(conn, w)
+                conn.execute(
+                    "UPDATE withdrawals SET receipt_json = ? WHERE id = ?",
+                    (_json(result.model_dump(mode="json")), w["id"]),
+                )
 
     # ------------------------------------------------------------------
     # helpers
@@ -244,11 +270,13 @@ class WalletService:
                 SELECT u.*,
                        s.withdrawal_id AS spent_by,
                        r.root_id       AS reserved_by,
-                       co.withdrawal_id AS change_from
+                       co.withdrawal_id AS change_from,
+                       ca.withdrawal_id AS consolidation_from
                   FROM utxos u
                   LEFT JOIN spends s ON s.utxo_id = u.id
                   LEFT JOIN withdrawal_reservations r ON r.utxo_id = u.id
                   LEFT JOIN change_outputs co ON co.utxo_id = u.id
+                  LEFT JOIN consolidation_arrivals ca ON ca.recipient_utxo_id = u.id
                  ORDER BY u.id
                 """
             ).fetchall()
@@ -260,6 +288,9 @@ class WalletService:
                 if row["change_from"] is not None:
                     item.origin = "change"
                     item.change_from_withdrawal_id = row["change_from"]
+                if row["consolidation_from"] is not None:
+                    item.origin = "consolidation"
+                    item.consolidation_from_withdrawal_id = row["consolidation_from"]
                 if status is None or item.status == status:
                     out.append(item)
             return out
@@ -276,6 +307,14 @@ class WalletService:
             if change is not None:
                 item.origin = "change"
                 item.change_from_withdrawal_id = change["withdrawal_id"]
+            arrival = conn.execute(
+                "SELECT withdrawal_id FROM consolidation_arrivals "
+                "WHERE recipient_utxo_id = ?",
+                (utxo_id,),
+            ).fetchone()
+            if arrival is not None:
+                item.origin = "consolidation"
+                item.consolidation_from_withdrawal_id = arrival["withdrawal_id"]
             return item
 
     # ------------------------------------------------------------------
@@ -543,6 +582,12 @@ class WalletService:
                         f"{w['confirm_txid']}; re-report that txid to replay the "
                         "original result",
                     )
+                # The first receipt is returned verbatim, even if a later
+                # consolidation arrival re-booked the change output's vout.
+                if w["receipt_json"]:
+                    return ConfirmResult.model_validate(
+                        json.loads(w["receipt_json"])
+                    )
                 return self._replay_confirmation(conn, w)
 
             settled = conn.execute(
@@ -672,7 +717,7 @@ class WalletService:
             fresh = conn.execute(
                 "SELECT * FROM withdrawals WHERE id = ?", (w["id"],)
             ).fetchone()
-            return ConfirmResult(
+            result = ConfirmResult(
                 withdrawal=self._withdrawal_out(conn, fresh),
                 confirmation=ConfirmationOut(
                     txid=body.txid,
@@ -683,6 +728,13 @@ class WalletService:
                     superseded_withdrawal_ids=superseded_ids,
                 ),
             )
+            # Freeze the first receipt: replays must return it verbatim even
+            # after a consolidation arrival re-books the change vout.
+            conn.execute(
+                "UPDATE withdrawals SET receipt_json = ? WHERE id = ?",
+                (_json(result.model_dump(mode="json")), w["id"]),
+            )
+            return result
 
     def _replay_confirmation(self, conn: sqlite3.Connection,
                              w: sqlite3.Row) -> ConfirmResult:
@@ -725,7 +777,8 @@ class WalletService:
         The offline model does not know the real transaction's output layout,
         so the recipient is assumed to be an earlier output and change is
         assigned the next unused index.  This keeps ``(txid, vout)`` unique
-        even if synthetic outputs share the txid.
+        even if synthetic outputs share the txid.  A consolidation arrival
+        later re-books the change to the real index reported on-chain.
         """
         vout = 1
         while conn.execute(
@@ -733,6 +786,243 @@ class WalletService:
         ).fetchone():
             vout += 1
         return vout
+
+    # ------------------------------------------------------------------
+    # consolidation arrivals
+    # ------------------------------------------------------------------
+    def register_consolidation_arrival(
+        self, body: ConsolidationArrivalCreate
+    ) -> ConsolidationArrivalOut:
+        with self.store.tx() as conn:
+            if self.consolidation_address is None:
+                raise ApiError(
+                    409,
+                    "consolidation_not_configured",
+                    "no consolidation address is configured at startup; "
+                    "consolidation arrivals are not accepted",
+                )
+            w = conn.execute(
+                "SELECT * FROM withdrawals WHERE confirm_txid = ?", (body.txid,)
+            ).fetchone()
+            if w is None or w["status"] != "confirmed":
+                raise ApiError(
+                    404,
+                    "confirmation_not_found",
+                    f"no confirmed withdrawal was registered with txid "
+                    f"{body.txid}",
+                )
+            if w["to_address"] != self.consolidation_address:
+                raise ApiError(
+                    409,
+                    "not_consolidation_withdrawal",
+                    f"withdrawal {w['id']} paid {w['to_address']}, not the "
+                    f"consolidation address {self.consolidation_address}",
+                )
+
+            detail = {
+                "txid": body.txid,
+                "recipient": {
+                    "vout": body.recipient.vout,
+                    "address": body.recipient.address,
+                    "amount_sats": body.recipient.amount_sats,
+                },
+                "change": (
+                    {
+                        "vout": body.change.vout,
+                        "address": body.change.address,
+                        "amount_sats": body.change.amount_sats,
+                    }
+                    if body.change is not None
+                    else None
+                ),
+            }
+            canonical = _json(detail)
+
+            existing = conn.execute(
+                "SELECT * FROM consolidation_arrivals WHERE withdrawal_id = ?",
+                (w["id"],),
+            ).fetchone()
+            if existing is not None:
+                if existing["detail"] != canonical:
+                    raise ApiError(
+                        409,
+                        "arrival_mismatch",
+                        f"withdrawal {w['id']} already has a consolidation "
+                        "arrival booked with different details; re-report the "
+                        "original details to replay it",
+                    )
+                # Identical re-report: return the original recipient coin id.
+                return self._arrival_out(conn, existing)
+
+            # Every reported item must match the actually confirmed version.
+            if (body.recipient.address != w["to_address"]
+                    or body.recipient.amount_sats != int(w["to_amount_sats"])):
+                raise ApiError(
+                    400,
+                    "recipient_mismatch",
+                    f"recipient must be {w['to_amount_sats']} sats to "
+                    f"{w['to_address']} as confirmed in version "
+                    f"{w['version']}",
+                )
+            change_sats = int(w["change_sats"])
+            change_row = self._change_utxo(conn, w["id"])
+            if change_sats > 0:
+                assert change_row is not None  # created at confirmation
+                if body.change is None:
+                    raise ApiError(
+                        400,
+                        "change_required",
+                        f"the confirmed version recorded {change_sats} sats of "
+                        "change; the change output must be reported",
+                    )
+                if (body.change.address != w["change_address"]
+                        or body.change.amount_sats != change_sats):
+                    raise ApiError(
+                        400,
+                        "change_mismatch",
+                        f"change must be {change_sats} sats to "
+                        f"{w['change_address']} as confirmed in version "
+                        f"{w['version']}",
+                    )
+                if body.change.vout == body.recipient.vout:
+                    raise ApiError(
+                        400,
+                        "duplicate_vout",
+                        f"recipient and change both claim output index "
+                        f"{body.change.vout}",
+                    )
+            elif body.change is not None:
+                raise ApiError(
+                    400,
+                    "unexpected_change",
+                    "the confirmed version recorded no change; the change "
+                    "output must be omitted",
+                )
+
+            # Re-book the change to its real index first: the coin keeps its
+            # id (and every reservation/spend recorded against it), and the
+            # tentative index it vacates becomes available for the recipient.
+            change_out: ChangeUtxoOut | None = None
+            change_utxo_id: int | None = None
+            change_vout: int | None = None
+            if change_sats > 0:
+                change_utxo_id = int(change_row["utxo_id"])
+                change_vout = int(body.change.vout)
+                if change_vout != int(change_row["vout"]):
+                    clash = conn.execute(
+                        "SELECT id FROM utxos WHERE txid = ? AND vout = ? "
+                        "AND id != ?",
+                        (body.txid, change_vout, change_utxo_id),
+                    ).fetchone()
+                    if clash is not None:
+                        raise ApiError(
+                            409,
+                            "vout_conflict",
+                            f"output {body.txid}:{change_vout} is already held "
+                            f"by coin {clash['id']}",
+                        )
+                    conn.execute(
+                        "UPDATE utxos SET vout = ? WHERE id = ?",
+                        (change_vout, change_utxo_id),
+                    )
+                    conn.execute(
+                        "UPDATE change_outputs SET change_index = ? "
+                        "WHERE withdrawal_id = ?",
+                        (change_vout, w["id"]),
+                    )
+                change_out = ChangeUtxoOut(
+                    utxo_id=change_utxo_id,
+                    txid=body.txid,
+                    vout=change_vout,
+                    amount_sats=change_sats,
+                    address=w["change_address"],
+                )
+
+            clash = conn.execute(
+                "SELECT id FROM utxos WHERE txid = ? AND vout = ?",
+                (body.txid, body.recipient.vout),
+            ).fetchone()
+            if clash is not None:
+                raise ApiError(
+                    409,
+                    "vout_conflict",
+                    f"output {body.txid}:{body.recipient.vout} is already "
+                    f"held by coin {clash['id']}",
+                )
+            now = _now()
+            cur = conn.execute(
+                "INSERT INTO utxos (txid, vout, amount_sats, address, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (body.txid, body.recipient.vout, body.recipient.amount_sats,
+                 body.recipient.address, now),
+            )
+            recipient_utxo_id = int(cur.lastrowid)
+            cur = conn.execute(
+                "INSERT INTO consolidation_arrivals "
+                "(withdrawal_id, root_id, txid, recipient_vout, "
+                "recipient_utxo_id, change_vout, change_utxo_id, detail, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (w["id"], w["root_id"], body.txid, body.recipient.vout,
+                 recipient_utxo_id, change_vout, change_utxo_id, canonical, now),
+            )
+            arrival_id = int(cur.lastrowid)
+            self._ledger(
+                conn, "consolidation_arrived", w["root_id"], w["id"],
+                {
+                    "arrival_id": arrival_id,
+                    "txid": body.txid,
+                    "recipient_utxo_id": recipient_utxo_id,
+                    "recipient_vout": body.recipient.vout,
+                    "recipient_amount_sats": body.recipient.amount_sats,
+                    "recipient_address": body.recipient.address,
+                    "change_utxo_id": change_utxo_id,
+                    "change_vout": change_vout,
+                    "change_sats": change_sats or None,
+                },
+            )
+            return ConsolidationArrivalOut(
+                arrival_id=arrival_id,
+                withdrawal_id=w["id"],
+                root_id=w["root_id"],
+                txid=body.txid,
+                recipient=ChangeUtxoOut(
+                    utxo_id=recipient_utxo_id,
+                    txid=body.txid,
+                    vout=body.recipient.vout,
+                    amount_sats=body.recipient.amount_sats,
+                    address=body.recipient.address,
+                ),
+                change=change_out,
+                created_at=now,
+            )
+
+    def _arrival_out(self, conn: sqlite3.Connection,
+                     row: sqlite3.Row) -> ConsolidationArrivalOut:
+        recipient = conn.execute(
+            "SELECT * FROM utxos WHERE id = ?", (row["recipient_utxo_id"],)
+        ).fetchone()
+        change: ChangeUtxoOut | None = None
+        if row["change_utxo_id"] is not None:
+            coin = conn.execute(
+                "SELECT * FROM utxos WHERE id = ?", (row["change_utxo_id"],)
+            ).fetchone()
+            change = ChangeUtxoOut(
+                utxo_id=coin["id"], txid=coin["txid"], vout=coin["vout"],
+                amount_sats=coin["amount_sats"], address=coin["address"],
+            )
+        return ConsolidationArrivalOut(
+            arrival_id=row["id"],
+            withdrawal_id=row["withdrawal_id"],
+            root_id=row["root_id"],
+            txid=row["txid"],
+            recipient=ChangeUtxoOut(
+                utxo_id=recipient["id"], txid=recipient["txid"],
+                vout=recipient["vout"], amount_sats=recipient["amount_sats"],
+                address=recipient["address"],
+            ),
+            change=change,
+            created_at=row["created_at"],
+        )
 
     # ------------------------------------------------------------------
     # reads

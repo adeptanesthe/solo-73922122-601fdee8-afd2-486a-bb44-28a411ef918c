@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     confirm_txid         TEXT,
     confirmed_at         TEXT,
     released_utxo_ids    TEXT    NOT NULL DEFAULT '[]',
+    -- Frozen copy of the first confirmation receipt (JSON).  Replays of the
+    -- confirm endpoint return it verbatim, even after a consolidation
+    -- arrival re-books the change output to its real vout.
+    receipt_json         TEXT,
     created_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     UNIQUE (root_id, version),
     CHECK (change_sats = 0 OR change_sats >= 3)
@@ -85,6 +89,27 @@ CREATE TABLE IF NOT EXISTS change_outputs (
     UNIQUE (withdrawal_id)
 );
 
+-- Consolidation arrivals: the on-chain outputs of a confirmed withdrawal
+-- whose recipient is the wallet's own consolidation address.  The recipient
+-- output becomes a fresh UTXO; the change output keeps its original coin id
+-- and is re-booked to the real vout reported here.  ``detail`` is the
+-- canonical JSON of the first report so identical re-reports replay and
+-- contradictory ones are rejected.
+CREATE TABLE IF NOT EXISTS consolidation_arrivals (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    withdrawal_id     TEXT    NOT NULL REFERENCES withdrawals(id),
+    root_id           TEXT    NOT NULL,
+    txid              TEXT    NOT NULL,
+    recipient_vout    INTEGER NOT NULL,
+    recipient_utxo_id INTEGER NOT NULL REFERENCES utxos(id),
+    change_vout       INTEGER,
+    change_utxo_id    INTEGER REFERENCES utxos(id),
+    detail            TEXT    NOT NULL,
+    created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (withdrawal_id),
+    UNIQUE (txid)
+);
+
 -- Append-only operation journal.  ``seq`` is the arrival/ledger order; the
 -- status of every UTXO can be explained by replaying it from the start.
 CREATE TABLE IF NOT EXISTS ledger (
@@ -120,7 +145,19 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            self._migrate()
             self._conn.execute("PRAGMA foreign_keys = ON")
+
+    def _migrate(self) -> None:
+        """Bring volumes created by older versions up to date, in place."""
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(withdrawals)")
+        }
+        if "receipt_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE withdrawals ADD COLUMN receipt_json TEXT"
+            )
 
     def close(self) -> None:
         with self._lock:
